@@ -9,6 +9,7 @@ const http = require('http');
 const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN;
 const TG_CHAT_ID = process.env.TG_CHAT_ID;
 const TG_THREAD_ID = process.env.TG_THREAD_ID;
+let IS_MIHOMO_ENABLED = false;
 
 let stats = {
     total: 0,
@@ -45,6 +46,44 @@ function escapeMarkdown(text) {
 }
 
 // --- 辅助函数：多格式智能用户提取 (支持 JSON数组、单双引号容错、多行文本、多种环境变量名) ---
+function normalizeAndDedupeUsers(rawUsers, sourceLabel = 'USERS_JSON') {
+    const users = [];
+    const seenUsernames = new Set();
+
+    for (const entry of rawUsers) {
+        if (!entry || typeof entry !== 'object') {
+            console.log('[用户配置] 跳过无效条目: 非对象。');
+            continue;
+        }
+
+        const username = String(entry.username || entry.user || entry.email || '').trim();
+        const password = String(entry.password || entry.pass || '').trim();
+        const serverId = String(entry.serverId || entry.server_id || '').trim();
+
+        if (!username || !password) {
+            console.log(`[用户配置] 跳过无效条目: username/password 不完整 (${maskUsernameForLog(username)})`);
+            continue;
+        }
+
+        const dedupeKey = username.toLowerCase();
+        if (seenUsernames.has(dedupeKey)) {
+            console.log(`[用户配置] 跳过重复账号: ${maskUsernameForLog(username)}`);
+            continue;
+        }
+
+        seenUsernames.add(dedupeKey);
+        users.push({ username, password, serverId: serverId || undefined });
+    }
+
+    console.log(`[用户配置] ${sourceLabel} 原始条目 ${rawUsers.length}，有效用户 ${users.length}`);
+    if (users.length > 0) {
+        console.log(`[用户配置] 本次执行账号: ${users.map((user) => maskUsernameForLog(user.username)).join(', ')}`);
+    }
+
+    stats.total = users.length;
+    return users;
+}
+
 function getUsers() {
     const rawUsers = (
         process.env.USERS_JSON || 
@@ -64,7 +103,7 @@ function getUsers() {
                     const content = fs.readFileSync(fullPath, 'utf8').trim();
                     if (content) {
                         console.log(`[用户配置] 从本地文件 ${file} 读取用户凭据...`);
-                        return parseUsersString(content);
+                        return normalizeAndDedupeUsers(parseUsersString(content), file);
                     }
                 } catch (e) {}
             }
@@ -74,22 +113,22 @@ function getUsers() {
         const singleUser = process.env.KATA_USERNAME || process.env.EMAIL || process.env.USERNAME_LOGIN;
         const singlePass = process.env.KATA_PASSWORD || process.env.PASSWORD || process.env.PASS_LOGIN;
         if (singleUser && singlePass) {
-            console.log('[用户配置] 从单账号环境变量读取到 1 个用户');
-            return [{
+            return normalizeAndDedupeUsers([{
                 username: singleUser.trim(),
                 password: singlePass.trim(),
                 serverId: (process.env.SERVER_ID || '').trim() || undefined
-            }];
+            }], '单账号环境变量');
         }
 
         console.error('\n❌ [错误] 未能获取到用户配置！');
         console.error('👉 请在 GitHub 仓库 -> Settings -> Secrets and variables -> Actions 中添加 Secret:');
         console.error('   Name:  USERS_JSON');
         console.error('   Value: [{"username": "your_email@example.com", "password": "your_password"}]\n');
+        stats.total = 0;
         return [];
     }
 
-    return parseUsersString(rawUsers);
+    return normalizeAndDedupeUsers(parseUsersString(rawUsers));
 }
 
 function parseUsersString(raw) {
@@ -101,12 +140,14 @@ function parseUsersString(raw) {
             cleaned = cleaned.replace(/'/g, '"');
         }
         const parsed = JSON.parse(cleaned);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed.map(item => ({
-                username: (item.username || item.user || item.email || '').trim(),
-                password: (item.password || item.pass || '').trim(),
-                serverId: item.serverId || item.server_id || undefined
-            })).filter(u => u.username && u.password);
+        if (Array.isArray(parsed)) {
+            return parsed;
+        }
+        if (parsed && Array.isArray(parsed.users)) {
+            return parsed.users;
+        }
+        if (parsed && typeof parsed === 'object' && (parsed.username || parsed.user || parsed.email || parsed.password || parsed.pass)) {
+            return [parsed];
         }
     } catch (e) {}
 
@@ -478,61 +519,6 @@ function maskUsernameForLog(username) {
     return `${maskedName}@${domain}`;
 }
 
-function getUsers() {
-    try {
-        if (process.env.USERS_JSON) {
-            const parsed = JSON.parse(process.env.USERS_JSON);
-            let rawUsers = [];
-
-            if (Array.isArray(parsed)) {
-                rawUsers = parsed;
-            } else if (parsed && Array.isArray(parsed.users)) {
-                rawUsers = parsed.users;
-            } else if (parsed && typeof parsed === 'object' && (parsed.username || parsed.password)) {
-                rawUsers = [parsed];
-            }
-
-            const users = [];
-            const seenUsernames = new Set();
-
-            for (const entry of rawUsers) {
-                if (!entry || typeof entry !== 'object') {
-                    console.log('[用户配置] 跳过无效条目: 非对象。');
-                    continue;
-                }
-
-                const username = String(entry.username || entry.email || '').trim();
-                const password = String(entry.password || '').trim();
-                const serverId = String(entry.serverId || '').trim();
-
-                if (!username || !password) {
-                    console.log(`[用户配置] 跳过无效条目: username/password 不完整 (${maskUsernameForLog(username)})`);
-                    continue;
-                }
-
-                const dedupeKey = username.toLowerCase();
-                if (seenUsernames.has(dedupeKey)) {
-                    console.log(`[用户配置] 跳过重复账号: ${maskUsernameForLog(username)}`);
-                    continue;
-                }
-
-                seenUsernames.add(dedupeKey);
-                users.push({ username, password, serverId });
-            }
-
-            console.log(`[用户配置] USERS_JSON 原始条目 ${rawUsers.length}，有效用户 ${users.length}`);
-            if (users.length > 0) {
-                console.log(`[用户配置] 本次执行账号: ${users.map((user) => maskUsernameForLog(user.username)).join(', ')}`);
-            }
-
-            stats.total = users.length;
-            return users;
-        }
-    } catch (e) {
-        console.error('解析 USERS_JSON 环境变量错误:', e);
-    }
-    return [];
-}
 
 // --- 核心辅助：通过 CDP 派发鼠标点击事件 ---
 async function dispatchCdpClick(page, x, y) {
@@ -1366,13 +1352,6 @@ async function switchMihomoProxy(name) {
         }
     }
 
-    if (proxyStats.source !== 'NONE') {
-        if (proxyPool.length === 0) {
-            console.log('[代理池] ⚠️ 警告：健康检查后未发现可用节点，将降级使用默认网络。');
-        } else {
-            console.log(`[代理池] 🚀 健康节点池已建立 (共 ${proxyPool.length} 个有效节点)，每个账号及其重试将依次轮换使用不同有效节点！\n`);
-        }
-    }
 
     let browser = null;
     for (let cdpAttempt = 1; cdpAttempt <= 3; cdpAttempt++) {
@@ -1414,7 +1393,7 @@ async function switchMihomoProxy(name) {
     }
 
     // --- 代理认证处理 ---
-    if (PROXY_CONFIG && PROXY_CONFIG.username && !SUB_URL) {
+    if (PROXY_CONFIG && PROXY_CONFIG.username && !PROXY_SOURCE) {
         console.log('[代理] 设置认证拦截...');
         await context.route('**/*', (route) => {
             route.continue({
